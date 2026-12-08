@@ -6,6 +6,13 @@
 3. 候选按 |子集| 升序枚举；同一子集只跑一次，追加试跑沿用已有输入与结果，不重跑。
 4. 找到的第一个成功配置即改动最少的成功配置；
    仅当所有比它更小的子集都验证失败后，才标记为"已证最少"。
+
+成品条目复用（省掉重新压缩）：
+每轮先算"复用指纹"= 条目顺序 + 压缩方式 + 生效压缩级别（STORE 模式忽略级别）。
+同实验里只要已有成功成品的指纹与本轮相同，就直接复用其每个条目的压缩后数据，
+仅按本轮参数重写 ZIP 头部（时间、属主等），不再压缩；复用产物与按本轮参数
+单独全量打包的 ZIP 逐字节一致。复用仍算一次试跑、仍参与逐字节比对与下载。
+复用写盘失败时本轮判失败，此前的 ZIP 成品不受影响、仍可按原摘要下载。
 """
 from __future__ import annotations
 
@@ -45,6 +52,9 @@ class Run:
     first_diff: int | None = None
     zip_path: str = ""
     logs: list[str] = field(default_factory=list)
+    reused: bool = False  # 是否复用了同实验已有成品的条目数据（未重新压缩）
+    reused_from: str = ""  # 被复用成品的 run_id
+    fingerprint: tuple | None = None  # 条目顺序+压缩方式+生效级别的复用指纹
 
 
 class Experiment:
@@ -67,9 +77,27 @@ class Experiment:
         self.proven_minimal = False
 
     # ------------------------------------------------------------------ 内部工具
+    def _find_donor(self, fingerprint: tuple) -> Run | None:
+        """在同实验已有成功成品中找指纹完全相同的最早一个作为复用来源。
+
+        指纹 = 条目顺序 + 压缩方式 + 生效压缩级别（STORE 时级别被打包器忽略，
+        不参与指纹）。时间、属主、日志级别不同不影响复用：头部按本轮参数重写，
+        条目压缩数据直接沿用。同指纹成品的条目数据逐字节等价，取最早一个
+        （通常即基准原始包）便于追溯。
+        """
+        for prior in self.runs:
+            if prior.ok and prior.fingerprint == fingerprint:
+                return prior
+        return None
+
     def _run_pack(self, run_id: str, kind: str, env_values: dict[str, str],
                   subset: list[str] | None = None) -> Run:
-        """调用样例打包器完成一次打包，并逐字节对照基准 ZIP。"""
+        """调用样例打包器完成一次打包，并逐字节对照基准 ZIP。
+
+        若同实验已有成品的条目顺序/压缩方式/生效级别与本轮一致，则复用其
+        条目数据跳过重新压缩；复用写盘失败时本轮直接判失败（不会再回退全量
+        打包），此前的 ZIP 成品不受影响、仍可按原摘要下载。
+        """
         run = Run(run_id=run_id, kind=kind, subset=subset or [], values=dict(env_values))
         out = os.path.join(self.work_dir, f"{run_id}.zip")
         logs: list[str] = []
@@ -79,13 +107,25 @@ class Experiment:
 
         try:
             cfg = zip_packager.parse_env(dict(env_values))
-            zip_packager.build_zip(self.src_dir, out, cfg, log)
+            rel_names = zip_packager._iter_files(self.src_dir, str(cfg["sort"]))
+            fingerprint = zip_packager.reuse_fingerprint(rel_names, cfg)
+            run.fingerprint = fingerprint
+            donor = self._find_donor(fingerprint)
+            donor_path = donor.zip_path if donor is not None else None
+            result = zip_packager.build_zip(
+                self.src_dir, out, cfg, log, donor_path=donor_path
+            )
         except zip_packager.PackagerError as exc:
             run.error = f"变量非法: {exc}"
         except OSError as exc:
+            # 写盘失败（目录只读、磁盘满等）：本轮失败，历史成品保持原样
             run.error = f"打包失败: {exc}"
+            log(40, run.error)
         else:
             run.ok = True
+            run.reused = bool(result["reused"])
+            if run.reused and donor is not None:
+                run.reused_from = donor.run_id
             run.zip_path = out
             run.size = os.path.getsize(out)
             with open(out, "rb") as fh:
@@ -221,6 +261,9 @@ class Experiment:
         with self.lock:
             diff_vars = [n for n in VAR_NAMES
                          if self.baseline_values.get(n) != self.repro_values.get(n)]
+            reused_trials = sum(
+                1 for r in self.runs if r.kind == "trial" and r.ok and r.reused
+            )
             return {
                 "initialized": self.initialized,
                 "variables": VARIABLES,
@@ -232,6 +275,7 @@ class Experiment:
                 "budget_used": self.budget_used,
                 "budget_limit": self.budget_limit,
                 "proven_minimal": self.proven_minimal,
+                "reused_trials": reused_trials,
                 "baseline": self._run_dict(self.baseline_run),
                 "repro": self._run_dict(self.repro_run),
                 "success": self._run_dict(self.success_run),
@@ -254,4 +298,6 @@ class Experiment:
             "match_baseline": run.match_baseline,
             "first_diff": run.first_diff,
             "logs": run.logs,
+            "reused": run.reused,
+            "reused_from": run.reused_from,
         }

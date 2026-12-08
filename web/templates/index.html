@@ -28,6 +28,7 @@
   .badge.red { background:#fee2e2; color:var(--red); }
   .badge.amber { background:#fef3c7; color:var(--amber); }
   .badge.gray { background:#e5e7eb; color:#374151; }
+  .badge.blue { background:#dbeafe; color:var(--blue); }
   .mono { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12px; word-break:break-all; }
   .muted { color:#6b7280; font-size:12px; }
   .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
@@ -75,6 +76,7 @@
       <div>剩余未跑<b id="s-pending">-</b></div>
       <div>已用试跑 / 次数上限<b id="s-budget">-</b></div>
       <div>值不同的变量数<b id="s-diff">-</b></div>
+      <div>复用成品轮次<b id="s-reused">-</b></div>
       <div>结论<b id="s-verdict">-</b></div>
     </div>
     <div class="row" style="margin-top:14px">
@@ -93,10 +95,15 @@
 
   <section class="card" id="runs-card" style="display:none">
     <h2>4. 试跑明细（按执行顺序）</h2>
+    <p class="muted" style="margin:0 0 10px">
+      条目标记“复用成品”表示：本轮与同实验某个已有 ZIP 的条目顺序、压缩方式及生效压缩级别
+      （STORE 模式忽略级别）完全相同，直接复用其条目压缩数据、仅重写头部，未重新压缩；
+      产物与按本轮参数单独全量打包的 ZIP 逐字节一致，仍计一次试跑并参与比对/下载。
+    </p>
     <table>
       <thead><tr>
         <th>#</th><th>改动子集（基准值覆盖复现值）</th><th>结果</th>
-        <th>SHA-256 前 12 位 / 大小</th><th>ZIP</th><th>详情</th>
+        <th>SHA-256 前 12 位 / 大小</th><th>打包方式</th><th>ZIP</th><th>详情</th>
       </tr></thead>
       <tbody id="runs-body"></tbody>
     </table>
@@ -184,6 +191,7 @@ function render(){
   document.getElementById("s-pending").textContent = state.candidates_pending;
   document.getElementById("s-budget").textContent = `${state.budget_used} / ${state.budget_limit}`;
   document.getElementById("s-diff").textContent = state.diff_vars.length;
+  document.getElementById("s-reused").textContent = state.reused_trials ?? 0;
   document.getElementById("s-verdict").innerHTML = verdictHtml(state);
   document.getElementById("run-hint").textContent =
     state.candidates_pending === 0 ? "候选子集已全部跑完。" :
@@ -201,6 +209,11 @@ function render(){
     const result = !r.ok ? `<span class="badge red">打包失败</span>`
       : r.match_baseline ? `<span class="badge green">逐字节一致 ✓</span>`
       : `<span class="badge red">不一致</span><div class="diff-hint">首个差异字节偏移 ${r.first_diff}</div>`;
+    const packWay = r.ok
+      ? (r.reused
+          ? `<span class="badge blue">复用成品</span><div class="muted">来源 ${r.reused_from}<br>跳过重新压缩</div>`
+          : `<span class="badge gray">全量打包</span>`)
+      : "-";
     const changed = r.subset.map(n => {
       const v = r.values[n];
       return `<div><b>${n}</b> = <span class="mono">${v ?? ""}</span></div>`;
@@ -210,10 +223,11 @@ function render(){
       <td>${changed || "<span class='muted'>（空集）</span>"}<div class="muted">${r.error || ""}</div></td>
       <td>${result}</td>
       <td class="mono">${short(r.sha256)}<div class="muted">${fmtSize(r.size)}</div></td>
+      <td>${packWay}</td>
       <td>${r.ok ? `<a class="zip" href="/api/runs/${r.run_id}/zip">下载</a>` : "-"}</td>
       <td><details><summary>打包日志</summary><pre class="logs">${(r.logs||[]).join("\\n")}</pre></details></td>
     </tr>`;
-  }).join("") || `<tr><td colspan="6" class="muted">还没有试跑（试跑次数为 0）。在上方追加次数后继续。</td></tr>`;
+  }).join("") || `<tr><td colspan="7" class="muted">还没有试跑（试跑次数为 0）。在上方追加次数后继续。</td></tr>`;
 }
 
 async function post(url, body){
